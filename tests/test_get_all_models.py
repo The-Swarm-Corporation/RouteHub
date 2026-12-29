@@ -6,6 +6,32 @@ from routehub import get_all_models as gam
 from routehub._http import httpx
 
 ROUTES = {
+    "api.trustedrouter.com/v1/models": {
+        "data": [
+            {
+                "id": "anthropic/claude-sonnet-4.6",
+                "name": "Anthropic: Claude Sonnet 4.6",
+                "context_length": 1000000,
+                "architecture": {
+                    "input_modalities": ["text", "image"],
+                    "output_modalities": ["text"],
+                },
+                "pricing": {
+                    "prompt": "0.000003",
+                    "completion": "0.000015",
+                },
+                "top_provider": {"max_completion_tokens": 128000},
+                "supported_parameters": ["tools", "reasoning"],
+            },
+            {
+                "id": "qwen/qwen3-embedding-8b",
+                "architecture": {
+                    "input_modalities": ["text"],
+                    "output_modalities": ["embeddings"],
+                },
+            },
+        ]
+    },
     "openrouter.ai/api/v1/models": {
         "data": [
             {
@@ -364,6 +390,27 @@ class TestParsers:
             "input_cost_per_token"
         ] == pytest.approx(0.000003)
         assert "authorization" not in provider_api[-1][1]
+
+    def test_trustedrouter_is_listed_only_with_a_key(
+        self, provider_api, monkeypatch
+    ):
+        monkeypatch.delenv("TRUSTEDROUTER_API_KEY", raising=False)
+        assert "trustedrouter" not in gam.configured_providers()
+        monkeypatch.setenv("TRUSTEDROUTER_API_KEY", "test-tr")
+        entries = by_id(gam.get_models("trustedrouter"))
+        claude = entries["trustedrouter/anthropic/claude-sonnet-4.6"]
+        assert claude["type"] == "chat"
+        assert claude["context_window"] == 1000000
+        assert claude["max_output_tokens"] == 128000
+        assert claude["supports_function_calling"] is True
+        assert claude["input_cost_per_token"] == pytest.approx(
+            0.000003
+        )
+        embed = entries["trustedrouter/qwen/qwen3-embedding-8b"]
+        assert embed["type"] == "embedding"
+        assert (
+            provider_api[-1][1]["authorization"] == "Bearer test-tr"
+        )
 
 
 class TestAuth:

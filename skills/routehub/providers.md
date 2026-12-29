@@ -12,6 +12,7 @@ Prefix the model with its provider. The key is read from the first set variable 
 | xAI | `xai/grok-4` | `XAI_API_KEY` | `XAI_API_BASE` |
 | DeepSeek | `deepseek/deepseek-chat` | `DEEPSEEK_API_KEY` | `DEEPSEEK_API_BASE` |
 | OpenRouter | `openrouter/anthropic/claude-sonnet-4.6` | `OPENROUTER_API_KEY`, `OR_API_KEY` | `OPENROUTER_API_BASE` |
+| TrustedRouter | `trustedrouter/anthropic/claude-sonnet-4.6` | `TRUSTEDROUTER_API_KEY` | `TRUSTEDROUTER_API_BASE` |
 | Together AI | `together_ai/meta-llama/Llama-3.3-70B-Instruct-Turbo` | `TOGETHERAI_API_KEY`, `TOGETHER_API_KEY`, `TOGETHER_AI_TOKEN` | `TOGETHERAI_API_BASE` |
 | Mistral | `mistral/mistral-large-latest` | `MISTRAL_API_KEY` | `MISTRAL_API_BASE` |
 | Cohere | `cohere/...` | `COHERE_API_KEY`, `CO_API_KEY` | none |

@@ -84,6 +84,12 @@ PROVIDERS = {
             ("OPENROUTER_API_BASE",),
         ),
         Provider(
+            "trustedrouter",
+            "https://api.trustedrouter.com/v1",
+            ("TRUSTEDROUTER_API_KEY",),
+            ("TRUSTEDROUTER_API_BASE",),
+        ),
+        Provider(
             "together_ai",
             "https://api.together.xyz/v1",
             (

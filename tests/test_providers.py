@@ -38,6 +38,11 @@ from routehub.providers import PROVIDERS, split_model
             "anthropic/claude-sonnet-4.6",
         ),
         (
+            "trustedrouter/anthropic/claude-sonnet-4.6",
+            "trustedrouter",
+            "anthropic/claude-sonnet-4.6",
+        ),
+        (
             "together_ai/meta-llama/Llama-3.3-70B",
             "together_ai",
             "meta-llama/Llama-3.3-70B",

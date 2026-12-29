@@ -403,7 +403,12 @@ class TestRequestShaping:
         )
         assert "cache_control" in function
 
-    def test_cache_control_is_kept_for_openrouter(self, mock_openai):
+    @pytest.mark.parametrize(
+        "provider", ["openrouter", "trustedrouter"]
+    )
+    def test_cache_control_is_kept_for_gateways(
+        self, mock_openai, provider
+    ):
         client, recorder = mock_openai(ok())
         messages = [
             {
@@ -418,9 +423,10 @@ class TestRequestShaping:
             }
         ]
         rh.completion(
-            model="openrouter/anthropic/claude-sonnet-4.6",
+            model=f"{provider}/anthropic/claude-sonnet-4.6",
             messages=messages,
             client=client,
+            api_key="test-key",
         )
         assert recorder.last_json["messages"][0]["content"][0][
             "cache_control"

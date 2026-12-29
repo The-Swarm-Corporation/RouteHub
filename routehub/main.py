@@ -131,7 +131,7 @@ _REASONING_REJECTS = (
     "logit_bias",
 )
 # Providers that pass Anthropic cache_control markers through to Claude.
-_CACHE_CONTROL_PROVIDERS = frozenset({"openrouter"})
+_CACHE_CONTROL_PROVIDERS = frozenset({"openrouter", "trustedrouter"})
 # Providers whose OpenAI-compatible endpoint bills thinking tokens in
 # total_tokens without itemising them.
 _UNREPORTED_REASONING_PROVIDERS = frozenset({"gemini"})

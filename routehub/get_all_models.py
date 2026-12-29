@@ -497,10 +497,13 @@ def _openrouter_fields(
     }
 
 
-def _parse_openrouter(items: List[dict]) -> List[dict]:
-    """Parse OpenRouter's model records; prices are per token.
+def _openrouter_entries(
+    provider: str, items: List[dict]
+) -> List[dict]:
+    """Parse model records in OpenRouter's shape; prices are per token.
 
     Args:
+        provider (str): RouteHub provider name.
         items (List[dict]): Raw records.
 
     Returns:
@@ -511,7 +514,7 @@ def _parse_openrouter(items: List[dict]) -> List[dict]:
         top = item.get("top_provider") or {}
         entries.append(
             _entry(
-                "openrouter",
+                provider,
                 item["id"],
                 item,
                 context_window=item.get("context_length")
@@ -523,6 +526,43 @@ def _parse_openrouter(items: List[dict]) -> List[dict]:
                     item.get("pricing") or {},
                 ),
             )
+        )
+    return entries
+
+
+def _parse_openrouter(items: List[dict]) -> List[dict]:
+    """Parse OpenRouter's model records.
+
+    Args:
+        items (List[dict]): Raw records.
+
+    Returns:
+        List[dict]: Common entries.
+    """
+    return _openrouter_entries("openrouter", items)
+
+
+def _parse_trustedrouter(items: List[dict]) -> List[dict]:
+    """Parse TrustedRouter's model records, which use OpenRouter's shape.
+
+    Args:
+        items (List[dict]): Raw records.
+
+    Returns:
+        List[dict]: Common entries.
+    """
+    entries = _openrouter_entries("trustedrouter", items)
+    types = {
+        "text": "chat",
+        "image": "image",
+        "embeddings": "embedding",
+        "speech": "audio",
+        "transcription": "audio",
+    }
+    for entry in entries:
+        outputs = entry["output_modalities"] or ["text"]
+        entry["type"] = types.get(
+            "text" if "text" in outputs else outputs[0]
         )
     return entries
 
@@ -653,6 +693,12 @@ SOURCES: Dict[str, ModelSource] = {
             detail_url="https://openrouter.ai/api/v1/models/{model}/endpoints",
             detail_key="data",
             detail_parse=_parse_openrouter_endpoints,
+        ),
+        ModelSource(
+            "trustedrouter",
+            "https://api.trustedrouter.com/v1/models",
+            _parse_trustedrouter,
+            ("TRUSTEDROUTER_API_KEY",),
         ),
         ModelSource(
             "openai",
