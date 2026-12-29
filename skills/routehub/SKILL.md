@@ -170,7 +170,7 @@ details = response.usage.prompt_tokens_details
 cache_reads = details.cached_tokens if details else 0
 ```
 
-`cache_control` on content blocks and tool definitions goes to Anthropic unchanged and passes through to OpenRouter. It is stripped for every other provider. For Claude, `prompt_tokens` includes cache reads and writes, and usage also carries `cache_read_input_tokens` and `cache_creation_input_tokens`.
+`cache_control` on content blocks and tool definitions goes to Anthropic unchanged and passes through to OpenRouter and TrustedRouter. It is stripped for every other provider. For Claude, `prompt_tokens` includes cache reads and writes, and usage also carries `cache_read_input_tokens` and `cache_creation_input_tokens`.
 
 ## Embeddings
 
@@ -289,7 +289,7 @@ except routehub.RateLimitError as error:
 
 - Responses are OpenAI SDK objects. Use attribute access (`response.choices[0].message.content`) or `response.model_dump()`; `response["choices"]` raises `TypeError`.
 - `max_tokens` is sent as `max_completion_tokens` to OpenAI, and to Azure for reasoning models (`o1`, `o3`, `o4`, `gpt-5`, `gpt-6`, except `-chat` variants). Claude gets 4,096 output tokens when neither is set.
-- `cache_control` markers are kept only for Anthropic and OpenRouter.
+- `cache_control` markers are kept only for Anthropic, OpenRouter and TrustedRouter.
 - litellm-only keyword arguments (`metadata`, `caching`, `cache`, `fallbacks`, `retry_policy`, `logger_fn`, any `litellm_*` name, ...) are accepted and ignored. `fallbacks` does nothing: catch the error and call the next model yourself.
 - Any other unknown keyword argument is sent to the provider in the request body unless `drop_params=True`. A misspelt argument is not caught locally: it reaches the provider, which may reject or ignore it.
 - Settings are per call. Pass `num_retries`, `drop_params`, `ssl_verify` and the rest to each call, or wrap `completion` in your own function.
