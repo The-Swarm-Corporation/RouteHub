@@ -432,9 +432,9 @@ def _native_assistant_blocks(
     actual_calls = message.get("tool_calls")
     if actual_calls is None:
         actual_calls = []
-    if not isinstance(actual_calls, list) or len(
-        actual_calls
-    ) != len(expected_tools):
+    if not isinstance(actual_calls, list) or len(actual_calls) != len(
+        expected_tools
+    ):
         return None
     for call, native in zip(actual_calls, expected_tools):
         if not isinstance(call, dict):

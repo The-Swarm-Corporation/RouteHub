@@ -1534,13 +1534,61 @@ class TestCompletionThroughAnthropic:
         assert recorder.last_json["model"] == "claude-sonnet-4-6"
 
 
+def _text(text, **extra):
+    return {"type": "text", "text": text, **extra}
+
+
+def _thinking(text, signature, **extra):
+    return {
+        "type": "thinking",
+        "thinking": text,
+        "signature": signature,
+        **extra,
+    }
+
+
+def _redacted(data):
+    return {"type": "redacted_thinking", "data": data}
+
+
+def _tool_use(call_id, name, payload):
+    return {
+        "type": "tool_use",
+        "id": call_id,
+        "name": name,
+        "input": payload,
+    }
+
+
+def _ev(kind, **body):
+    return (kind, {"type": kind, **body})
+
+
+def _block_events(index, block, *deltas):
+    return [
+        _ev("content_block_start", index=index, content_block=block),
+        *(
+            _ev("content_block_delta", index=index, delta=d)
+            for d in deltas
+        ),
+        _ev("content_block_stop", index=index),
+    ]
+
+
+def _dumped_assistant(
+    blocks, stop_reason="tool_use", json_mode=False
+):
+    response = anthropic.to_chat_completion(
+        message_response(blocks, stop_reason=stop_reason),
+        "claude-sonnet-4-6",
+        json_mode,
+    )
+    return response.model_dump()["choices"][0]["message"]
+
+
 def _reassemble_stream(chunks):
     """Reassemble an assistant message from Anthropic stream chunks."""
-    text = ""
-    reasoning = ""
-    thinking = []
-    calls = {}
-    fields = None
+    text, reasoning, thinking, calls, fields = "", "", [], {}, None
     for chunk in chunks:
         if not chunk.choices:
             continue
@@ -1593,82 +1641,81 @@ def _reassemble_stream(chunks):
     return message
 
 
+CANONICAL_TYPES = [
+    "thinking",
+    "redacted_thinking",
+    "text",
+    "tool_use",
+    "tool_use",
+]
+
+INTERLEAVED_TWO_TOOLS = [
+    _thinking("marker A", "opaque-A"),
+    _text("part 1"),
+    _tool_use("t1", "lookup", {"n": 1}),
+    _redacted("opaque-B"),
+    _text("part 2"),
+    _tool_use("t2", "lookup", {"n": 2}),
+]
+
+
+def _set_fn(key, value):
+    return lambda m: m["tool_calls"][0]["function"].__setitem__(
+        key, value
+    )
+
+
+def _set_tb(index, key, value):
+    return lambda m: m["thinking_blocks"][index].__setitem__(
+        key, value
+    )
+
+
 class TestAssistantNativeReplay:
     @pytest.mark.parametrize(
         "blocks, stop_reason",
         [
             pytest.param(
                 [
-                    {"type": "text", "text": "part 1"},
-                    {
-                        "type": "thinking",
-                        "thinking": "marker A",
-                        "signature": "opaque-A",
-                    },
-                    {
-                        "type": "tool_use",
-                        "id": "t1",
-                        "name": "lookup",
-                        "input": {
-                            "z": 1,
-                            "a": None,
-                            "nested": {"k": "v"},
-                        },
-                    },
-                    {"type": "text", "text": "part 2"},
+                    _text("part 1"),
+                    _thinking("marker A", "opaque-A"),
+                    _tool_use(
+                        "t1",
+                        "lookup",
+                        {"z": 1, "a": None, "nested": {"k": "v"}},
+                    ),
+                    _text("part 2"),
                 ],
                 "tool_use",
                 id="interleaved-one-tool-split-text",
             ),
             pytest.param(
                 [
-                    {
-                        "type": "thinking",
-                        "thinking": "marker A",
-                        "signature": "opaque-A",
-                    },
-                    {"type": "text", "text": "first"},
-                    {
-                        "type": "tool_use",
-                        "id": "t1",
-                        "name": "lookup",
-                        "input": {"item": "A"},
-                    },
-                    {
-                        "type": "redacted_thinking",
-                        "data": "opaque-B",
-                    },
-                    {
-                        "type": "thinking",
-                        "thinking": "marker C",
-                        "signature": "opaque-C",
-                    },
-                    {"type": "text", "text": "second"},
-                    {
-                        "type": "tool_use",
-                        "id": "t2",
-                        "name": "lookup",
-                        "input": {"item": "B", "count": 2},
-                    },
+                    _thinking("marker A", "opaque-A"),
+                    _text("first"),
+                    _tool_use("t1", "lookup", {"item": "A"}),
+                    _redacted("opaque-B"),
+                    _thinking("marker C", "opaque-C"),
+                    _text("second"),
+                    _tool_use(
+                        "t2", "lookup", {"item": "B", "count": 2}
+                    ),
                 ],
                 "tool_use",
                 id="interleaved-two-tools-opaque-and-text",
             ),
             pytest.param(
                 [
-                    {"type": "text", "text": "seg A"},
-                    {
-                        "type": "redacted_thinking",
-                        "data": "opaque-A",
-                    },
-                    {"type": "text", "text": "seg B"},
+                    _text("seg A"),
+                    _redacted("opaque-A"),
+                    _text("seg B"),
                 ],
                 "end_turn",
                 id="split-text-around-opaque-block",
             ),
             pytest.param(
                 [
-                    {"type": "text", "text": "seg A"},
+                    _text("seg A"),
                     {
                         "type": "server_tool_use",
                         "id": "srv_1",
@@ -1680,38 +1727,26 @@ class TestAssistantNativeReplay:
                         "tool_use_id": "srv_1",
                         "content": [],
                     },
-                    {"type": "text", "text": "seg B"},
+                    _text("seg B"),
                 ],
                 "end_turn",
                 id="split-text-around-server-blocks",
             ),
             pytest.param(
                 [
-                    {
-                        "type": "thinking",
-                        "thinking": "marker A",
-                        "signature": "opaque-A",
-                    },
-                    {"type": "text", "text": "calling"},
-                    {
-                        "type": "tool_use",
-                        "id": "t1",
-                        "name": "lookup",
-                        "input": {"b": [1, True, None], "a": 0},
-                    },
+                    _thinking("marker A", "opaque-A"),
+                    _text("calling"),
+                    _tool_use(
+                        "t1",
+                        "lookup",
+                        {"b": [1, True, None], "a": 0},
+                    ),
                 ],
                 "tool_use",
                 id="thinking-first-control-with-tool",
             ),
             pytest.param(
-                [
-                    {
-                        "type": "thinking",
-                        "thinking": "",
-                        "signature": "opaque-A",
-                    },
-                    {"type": "text", "text": "done"},
-                ],
+                [_thinking("", "opaque-A"), _text("done")],
                 "end_turn",
                 id="thinking-first-control-empty-thinking",
             ),
@@ -1730,12 +1765,7 @@ class TestAssistantNativeReplay:
                     blocks, stop_reason=stop_reason
                 ),
             ),
-            httpx.Response(
-                200,
-                json=message_response(
-                    [{"type": "text", "text": "OK"}]
-                ),
-            ),
+            httpx.Response(200, json=message_response([_text("OK")])),
         )
         first = rh.completion(
             model="claude-sonnet-4-6",
@@ -1751,57 +1781,57 @@ class TestAssistantNativeReplay:
         else:
             assistant = first.choices[0].message
 
-        followup = [
-            {"role": "user", "content": "Start"},
-            assistant,
-        ]
         tool_ids = [
             b["id"] for b in blocks if b.get("type") == "tool_use"
         ]
-        if tool_ids:
-            for tid in tool_ids:
-                followup.append(
-                    {
-                        "role": "tool",
-                        "tool_call_id": tid,
-                        "content": "result",
-                    }
-                )
-        else:
-            followup.append({"role": "user", "content": "Next"})
-
+        tail = (
+            [
+                {
+                    "role": "tool",
+                    "tool_call_id": tid,
+                    "content": "result",
+                }
+                for tid in tool_ids
+            ]
+            if tool_ids
+            else [{"role": "user", "content": "Next"}]
+        )
         rh.completion(
             model="claude-sonnet-4-6",
-            messages=followup,
+            messages=[{"role": "user", "content": "Start"}, assistant]
+            + tail,
             client=client,
         )
         replayed = recorder.last_json["messages"][1]["content"]
         assert replayed == blocks
         for got, want in zip(replayed, blocks):
             if want.get("type") == "tool_use":
-                assert list(got["input"].keys()) == list(
-                    want["input"].keys()
-                )
+                assert list(got["input"]) == list(want["input"])
                 assert json.dumps(got["input"]) == json.dumps(
                     want["input"]
                 )
+
+    def _replay(self, assistant):
+        body = build(
+            [
+                {"role": "user", "content": "Start"},
+                assistant,
+                {"role": "user", "content": "Continue"},
+            ]
+        )
+        return body["messages"][1]["content"]
 
     def test_message_cache_control_does_not_mutate_saved_blocks(
         self, mock_http
     ):
         original = [
-            {"type": "text", "text": "part 1"},
-            {"type": "redacted_thinking", "data": "opaque-A"},
-            {"type": "text", "text": "part 2"},
+            _text("part 1"),
+            _redacted("opaque-A"),
+            _text("part 2"),
         ]
         client, recorder = mock_http(
             httpx.Response(200, json=message_response(original)),
-            httpx.Response(
-                200,
-                json=message_response(
-                    [{"type": "text", "text": "OK"}]
-                ),
-            ),
+            httpx.Response(200, json=message_response([_text("OK")])),
         )
         first = rh.completion(
             model="claude-sonnet-4-6",
@@ -1819,15 +1849,10 @@ class TestAssistantNativeReplay:
             ],
             client=client,
         )
-        sent = recorder.last_json["messages"][1]["content"]
-        assert sent == [
-            {"type": "text", "text": "part 1"},
-            {"type": "redacted_thinking", "data": "opaque-A"},
-            {
-                "type": "text",
-                "text": "part 2",
-                "cache_control": CACHE,
-            },
+        assert recorder.last_json["messages"][1]["content"] == [
+            _text("part 1"),
+            _redacted("opaque-A"),
+            _text("part 2", cache_control=CACHE),
         ]
         stored = dumped["provider_specific_fields"][
             "anthropic_content_blocks"
@@ -1835,222 +1860,86 @@ class TestAssistantNativeReplay:
         assert "cache_control" not in stored[-1]
 
     def test_json_mode_replay_converts_synthetic_tool_to_text(self):
-        completion = anthropic.to_chat_completion(
-            message_response(
-                [
-                    {
-                        "type": "thinking",
-                        "thinking": "marker A",
-                        "signature": "opaque-A",
-                    },
-                    {
-                        "type": "tool_use",
-                        "id": "t_json",
-                        "name": anthropic.JSON_TOOL_NAME,
-                        "input": {"a": 1},
-                    },
-                ],
-                stop_reason="tool_use",
-            ),
-            "claude-sonnet-4-6",
-            True,
-        )
-        dumped = completion.model_dump()["choices"][0]["message"]
-        body = build(
+        dumped = _dumped_assistant(
             [
-                {"role": "user", "content": "Schema"},
-                dumped,
-                {"role": "user", "content": "Follow up"},
-            ]
+                _thinking("marker A", "opaque-A"),
+                _tool_use(
+                    "t_json", anthropic.JSON_TOOL_NAME, {"a": 1}
+                ),
+            ],
+            json_mode=True,
         )
-        assert body["messages"][1]["content"] == [
-            {
-                "type": "thinking",
-                "thinking": "marker A",
-                "signature": "opaque-A",
-            },
-            {"type": "text", "text": '{"a":1}'},
+        assert self._replay(dumped) == [
+            _thinking("marker A", "opaque-A"),
+            _text('{"a":1}'),
         ]
-
-    def _interleaved_dumped(self):
-        blocks = [
-            {
-                "type": "thinking",
-                "thinking": "marker A",
-                "signature": "opaque-A",
-            },
-            {"type": "text", "text": "part 1"},
-            {
-                "type": "tool_use",
-                "id": "t1",
-                "name": "lookup",
-                "input": {"n": 1},
-            },
-            {"type": "redacted_thinking", "data": "opaque-B"},
-            {"type": "text", "text": "part 2"},
-            {
-                "type": "tool_use",
-                "id": "t2",
-                "name": "lookup",
-                "input": {"n": 2},
-            },
-        ]
-        response = anthropic.to_chat_completion(
-            message_response(blocks, stop_reason="tool_use"),
-            "claude-sonnet-4-6",
-            False,
-        )
-        return response.model_dump()["choices"][0]["message"]
-
-    def _replay_content(self, assistant):
-        body = build(
-            [
-                {"role": "user", "content": "Start"},
-                assistant,
-                {"role": "user", "content": "Continue"},
-            ]
-        )
-        return body["messages"][1]["content"]
 
     def test_caller_text_edits_fall_back_to_canonical_rebuild(self):
-        edited = self._interleaved_dumped()
+        edited = _dumped_assistant(INTERLEAVED_TWO_TOOLS)
         edited["content"] = "edited text"
-        assert self._replay_content(edited) == [
-            {
-                "type": "thinking",
-                "thinking": "marker A",
-                "signature": "opaque-A",
-            },
-            {"type": "redacted_thinking", "data": "opaque-B"},
-            {"type": "text", "text": "edited text"},
-            {
-                "type": "tool_use",
-                "id": "t1",
-                "name": "lookup",
-                "input": {"n": 1},
-            },
-            {
-                "type": "tool_use",
-                "id": "t2",
-                "name": "lookup",
-                "input": {"n": 2},
-            },
+        assert self._replay(edited) == [
+            _thinking("marker A", "opaque-A"),
+            _redacted("opaque-B"),
+            _text("edited text"),
+            _tool_use("t1", "lookup", {"n": 1}),
+            _tool_use("t2", "lookup", {"n": 2}),
         ]
 
-        cleared = self._interleaved_dumped()
+        cleared = _dumped_assistant(INTERLEAVED_TWO_TOOLS)
         cleared["content"] = None
-        assert [
-            b["type"] for b in self._replay_content(cleared)
-        ] == [
+        assert [b["type"] for b in self._replay(cleared)] == [
             "thinking",
             "redacted_thinking",
             "tool_use",
             "tool_use",
         ]
 
-        structured = self._interleaved_dumped()
+        structured = _dumped_assistant(INTERLEAVED_TWO_TOOLS)
         structured["content"] = [
-            {
-                "type": "text",
-                "text": "part 1part 2",
-                "cache_control": CACHE,
-            }
+            _text("part 1part 2", cache_control=CACHE)
         ]
-        sent = self._replay_content(structured)
-        assert sent[2] == {
-            "type": "text",
-            "text": "part 1part 2",
-            "cache_control": CACHE,
-        }
+        assert self._replay(structured)[2] == _text(
+            "part 1part 2", cache_control=CACHE
+        )
 
-        no_text = anthropic.to_chat_completion(
-            message_response(
-                [
-                    {
-                        "type": "tool_use",
-                        "id": "t1",
-                        "name": "lookup",
-                        "input": {"n": 1},
-                    },
-                    {"type": "redacted_thinking", "data": "opaque-A"},
-                ],
-                stop_reason="tool_use",
-            ),
-            "claude-sonnet-4-6",
-            False,
-        ).model_dump()["choices"][0]["message"]
+        no_text = _dumped_assistant(
+            [
+                _tool_use("t1", "lookup", {"n": 1}),
+                _redacted("opaque-A"),
+            ]
+        )
         no_text["content"] = "added"
-        assert self._replay_content(no_text) == [
-            {"type": "redacted_thinking", "data": "opaque-A"},
-            {"type": "text", "text": "added"},
-            {
-                "type": "tool_use",
-                "id": "t1",
-                "name": "lookup",
-                "input": {"n": 1},
-            },
+        assert self._replay(no_text) == [
+            _redacted("opaque-A"),
+            _text("added"),
+            _tool_use("t1", "lookup", {"n": 1}),
         ]
 
     @pytest.mark.parametrize(
         "mutate, expected_first_input",
         [
-            (
-                lambda m: m["tool_calls"][0]["function"].__setitem__(
-                    "arguments", '{"n": 99}'
-                ),
-                {"n": 99},
-            ),
-            (
-                lambda m: m["tool_calls"][0]["function"].__setitem__(
-                    "arguments", '{"n": true}'
-                ),
-                {"n": True},
-            ),
-            (
-                lambda m: m["tool_calls"][0]["function"].__setitem__(
-                    "arguments", '{"n": 1.0}'
-                ),
-                {"n": 1.0},
-            ),
-            (
-                lambda m: m["tool_calls"][0]["function"].__setitem__(
-                    "arguments", "not json"
-                ),
-                {},
-            ),
-            (
-                lambda m: m["tool_calls"][0]["function"].__setitem__(
-                    "name", "other"
-                ),
-                {"n": 1},
-            ),
+            (_set_fn("arguments", '{"n": 99}'), {"n": 99}),
+            (_set_fn("arguments", '{"n": true}'), {"n": True}),
+            (_set_fn("arguments", '{"n": 1.0}'), {"n": 1.0}),
+            (_set_fn("arguments", "not json"), {}),
+            (_set_fn("name", "other"), {"n": 1}),
             (
                 lambda m: m["tool_calls"][0].__setitem__(
                     "id", "t_new"
                 ),
                 {"n": 1},
             ),
-            (
-                lambda m: m["tool_calls"].pop(),
-                {"n": 1},
-            ),
-            (
-                lambda m: m["tool_calls"].reverse(),
-                {"n": 2},
-            ),
+            (lambda m: m["tool_calls"].pop(), {"n": 1}),
+            (lambda m: m["tool_calls"].reverse(), {"n": 2}),
         ],
     )
     def test_caller_tool_edits_fall_back_to_canonical_rebuild(
         self, mutate, expected_first_input
     ):
-        dumped = self._interleaved_dumped()
+        dumped = _dumped_assistant(INTERLEAVED_TWO_TOOLS)
         mutate(dumped)
-        sent = self._replay_content(dumped)
-        assert [b["type"] for b in sent[:3]] == [
-            "thinking",
-            "redacted_thinking",
-            "text",
-        ]
+        sent = self._replay(dumped)
+        assert [b["type"] for b in sent[:3]] == CANONICAL_TYPES[:3]
         assert sent[2]["text"] == "part 1part 2"
         first_tool = sent[3]
         assert first_tool["type"] == "tool_use"
@@ -2059,95 +1948,81 @@ class TestAssistantNativeReplay:
             expected_first_input
         )
 
-    def test_caller_opaque_block_edits_fall_back_to_canonical(self):
-        edit_thinking = self._interleaved_dumped()
-        edit_thinking["thinking_blocks"][0]["thinking"] = "marker X"
-        sent = self._replay_content(edit_thinking)
-        assert [b["type"] for b in sent] == [
-            "thinking",
-            "redacted_thinking",
-            "text",
-            "tool_use",
-            "tool_use",
-        ]
-        assert sent[0]["thinking"] == "marker X"
-
-        edit_sig = self._interleaved_dumped()
-        edit_sig["thinking_blocks"][0]["signature"] = "opaque-X"
-        sent = self._replay_content(edit_sig)
-        assert sent[0]["signature"] == "opaque-X"
-        assert sent[2]["text"] == "part 1part 2"
-
-        edit_redacted = self._interleaved_dumped()
-        edit_redacted["thinking_blocks"][1]["data"] = "opaque-X"
-        sent = self._replay_content(edit_redacted)
-        assert sent[1]["data"] == "opaque-X"
-        assert sent[2]["text"] == "part 1part 2"
-
-        add_cache = self._interleaved_dumped()
-        add_cache["thinking_blocks"][0]["cache_control"] = CACHE
-        sent = self._replay_content(add_cache)
-        assert sent[0]["cache_control"] == CACHE
-        assert sent[2]["text"] == "part 1part 2"
-
-        removed_thinking = self._interleaved_dumped()
-        removed_thinking.pop("thinking_blocks")
-        sent = self._replay_content(removed_thinking)
-        assert [b["type"] for b in sent] == [
-            "text",
-            "tool_use",
-            "tool_use",
-        ]
-
-        edit_reasoning = self._interleaved_dumped()
-        edit_reasoning["reasoning_content"] = "edited"
-        sent = self._replay_content(edit_reasoning)
-        assert [b["type"] for b in sent] == [
-            "thinking",
-            "redacted_thinking",
-            "text",
-            "tool_use",
-            "tool_use",
-        ]
-
-        tampered_meta = self._interleaved_dumped()
-        tampered_meta["provider_specific_fields"][
-            "anthropic_content_blocks"
-        ][1]["text"] = "tampered"
-        sent = self._replay_content(tampered_meta)
-        assert [b["type"] for b in sent] == [
-            "thinking",
-            "redacted_thinking",
-            "text",
-            "tool_use",
-            "tool_use",
-        ]
-        assert sent[2]["text"] == "part 1part 2"
-
-        corrupt_meta = self._interleaved_dumped()
-        corrupt_meta["provider_specific_fields"] = {
-            "anthropic_content_blocks": "invalid"
-        }
-        sent = self._replay_content(corrupt_meta)
-        assert [b["type"] for b in sent] == [
-            "thinking",
-            "redacted_thinking",
-            "text",
-            "tool_use",
-            "tool_use",
-        ]
+    @pytest.mark.parametrize(
+        "mutate, expected_types, check",
+        [
+            (
+                _set_tb(0, "thinking", "marker X"),
+                CANONICAL_TYPES,
+                lambda s: s[0]["thinking"] == "marker X",
+            ),
+            (
+                _set_tb(0, "signature", "opaque-X"),
+                CANONICAL_TYPES,
+                lambda s: (
+                    s[0]["signature"] == "opaque-X"
+                    and s[2]["text"] == "part 1part 2"
+                ),
+            ),
+            (
+                _set_tb(1, "data", "opaque-X"),
+                CANONICAL_TYPES,
+                lambda s: (
+                    s[1]["data"] == "opaque-X"
+                    and s[2]["text"] == "part 1part 2"
+                ),
+            ),
+            (
+                _set_tb(0, "cache_control", CACHE),
+                CANONICAL_TYPES,
+                lambda s: (
+                    s[0]["cache_control"] == CACHE
+                    and s[2]["text"] == "part 1part 2"
+                ),
+            ),
+            (
+                lambda m: m.pop("thinking_blocks"),
+                ["text", "tool_use", "tool_use"],
+                lambda s: s[0]["text"] == "part 1part 2",
+            ),
+            (
+                lambda m: m.__setitem__(
+                    "reasoning_content", "edited"
+                ),
+                CANONICAL_TYPES,
+                lambda s: s[2]["text"] == "part 1part 2",
+            ),
+            (
+                lambda m: m["provider_specific_fields"][
+                    "anthropic_content_blocks"
+                ][1].__setitem__("text", "tampered"),
+                CANONICAL_TYPES,
+                lambda s: s[2]["text"] == "part 1part 2",
+            ),
+            (
+                lambda m: m.__setitem__(
+                    "provider_specific_fields",
+                    {"anthropic_content_blocks": "invalid"},
+                ),
+                CANONICAL_TYPES,
+                lambda s: s[2]["text"] == "part 1part 2",
+            ),
+        ],
+    )
+    def test_caller_opaque_block_edits_fall_back_to_canonical(
+        self, mutate, expected_types, check
+    ):
+        dumped = _dumped_assistant(INTERLEAVED_TWO_TOOLS)
+        mutate(dumped)
+        sent = self._replay(dumped)
+        assert [b["type"] for b in sent] == expected_types
+        assert check(sent)
 
     def test_hand_constructed_messages_use_canonical_rebuild(self):
         manual = {
             "role": "assistant",
             "content": "hello",
-            "thinking_blocks": [
-                {
-                    "type": "thinking",
-                    "thinking": "marker A",
-                    "signature": "opaque-A",
-                }
-            ],
+            "thinking_blocks": [_thinking("marker A", "opaque-A")],
             "tool_calls": [
                 {
                     "id": "t1",
@@ -2162,225 +2037,61 @@ class TestAssistantNativeReplay:
                 "other_provider": {"opaque": "label"}
             },
         }
-        sent = self._replay_content(manual)
-        assert sent == [
-            {
-                "type": "thinking",
-                "thinking": "marker A",
-                "signature": "opaque-A",
-            },
-            {"type": "text", "text": "hello"},
-            {
-                "type": "tool_use",
-                "id": "t1",
-                "name": "lookup",
-                "input": {"x": 1},
-            },
+        assert self._replay(manual) == [
+            _thinking("marker A", "opaque-A"),
+            _text("hello"),
+            _tool_use("t1", "lookup", {"x": 1}),
         ]
 
     def test_streaming_final_chunk_preserves_interleaved_replay(
         self, mock_http
     ):
         events = [
-            (
+            _ev(
                 "message_start",
-                {
-                    "type": "message_start",
-                    "message": {
-                        "id": "msg_stream_1",
-                        "model": "claude-sonnet-4-6",
-                        "usage": {
-                            "input_tokens": 12,
-                            "output_tokens": 1,
-                        },
-                    },
+                message={
+                    "id": "msg_stream_1",
+                    "model": "claude-sonnet-4-6",
+                    "usage": {"input_tokens": 12, "output_tokens": 1},
                 },
             ),
-            (
-                "content_block_start",
+            *_block_events(
+                0,
+                {"type": "thinking", "thinking": ""},
+                {"type": "thinking_delta", "thinking": "marker A"},
+                {"type": "signature_delta", "signature": "opaque-A"},
+            ),
+            *_block_events(
+                1, _text(""), {"type": "text_delta", "text": "part 1"}
+            ),
+            *_block_events(
+                2,
+                _tool_use("t1", "lookup", {}),
                 {
-                    "type": "content_block_start",
-                    "index": 0,
-                    "content_block": {
-                        "type": "thinking",
-                        "thinking": "",
-                    },
+                    "type": "input_json_delta",
+                    "partial_json": '{"item": ',
                 },
+                {"type": "input_json_delta", "partial_json": '"A"}'},
             ),
-            (
-                "content_block_delta",
-                {
-                    "type": "content_block_delta",
-                    "index": 0,
-                    "delta": {
-                        "type": "thinking_delta",
-                        "thinking": "marker A",
-                    },
-                },
+            *_block_events(3, _redacted("opaque-B")),
+            *_block_events(
+                4, _text(""), {"type": "text_delta", "text": "part 2"}
             ),
-            (
-                "content_block_delta",
-                {
-                    "type": "content_block_delta",
-                    "index": 0,
-                    "delta": {
-                        "type": "signature_delta",
-                        "signature": "opaque-A",
-                    },
-                },
-            ),
-            (
-                "content_block_stop",
-                {"type": "content_block_stop", "index": 0},
-            ),
-            (
-                "content_block_start",
-                {
-                    "type": "content_block_start",
-                    "index": 1,
-                    "content_block": {"type": "text", "text": ""},
-                },
-            ),
-            (
-                "content_block_delta",
-                {
-                    "type": "content_block_delta",
-                    "index": 1,
-                    "delta": {
-                        "type": "text_delta",
-                        "text": "part 1",
-                    },
-                },
-            ),
-            (
-                "content_block_stop",
-                {"type": "content_block_stop", "index": 1},
-            ),
-            (
-                "content_block_start",
-                {
-                    "type": "content_block_start",
-                    "index": 2,
-                    "content_block": {
-                        "type": "tool_use",
-                        "id": "t1",
-                        "name": "lookup",
-                        "input": {},
-                    },
-                },
-            ),
-            (
-                "content_block_delta",
-                {
-                    "type": "content_block_delta",
-                    "index": 2,
-                    "delta": {
-                        "type": "input_json_delta",
-                        "partial_json": '{"item": ',
-                    },
-                },
-            ),
-            (
-                "content_block_delta",
-                {
-                    "type": "content_block_delta",
-                    "index": 2,
-                    "delta": {
-                        "type": "input_json_delta",
-                        "partial_json": '"A"}',
-                    },
-                },
-            ),
-            (
-                "content_block_stop",
-                {"type": "content_block_stop", "index": 2},
-            ),
-            (
-                "content_block_start",
-                {
-                    "type": "content_block_start",
-                    "index": 3,
-                    "content_block": {
-                        "type": "redacted_thinking",
-                        "data": "opaque-B",
-                    },
-                },
-            ),
-            (
-                "content_block_stop",
-                {"type": "content_block_stop", "index": 3},
-            ),
-            (
-                "content_block_start",
-                {
-                    "type": "content_block_start",
-                    "index": 4,
-                    "content_block": {"type": "text", "text": ""},
-                },
-            ),
-            (
-                "content_block_delta",
-                {
-                    "type": "content_block_delta",
-                    "index": 4,
-                    "delta": {
-                        "type": "text_delta",
-                        "text": "part 2",
-                    },
-                },
-            ),
-            (
-                "content_block_stop",
-                {"type": "content_block_stop", "index": 4},
-            ),
-            (
-                "content_block_start",
-                {
-                    "type": "content_block_start",
-                    "index": 5,
-                    "content_block": {
-                        "type": "tool_use",
-                        "id": "t2",
-                        "name": "ping",
-                        "input": {},
-                    },
-                },
-            ),
-            (
-                "content_block_stop",
-                {"type": "content_block_stop", "index": 5},
-            ),
-            (
+            *_block_events(5, _tool_use("t2", "ping", {})),
+            _ev(
                 "message_delta",
-                {
-                    "type": "message_delta",
-                    "delta": {"stop_reason": "tool_use"},
-                    "usage": {"output_tokens": 30},
-                },
+                delta={"stop_reason": "tool_use"},
+                usage={"output_tokens": 30},
             ),
-            ("message_stop", {"type": "message_stop"}),
+            _ev("message_stop"),
         ]
-        expected_blocks = [
-            {
-                "type": "thinking",
-                "thinking": "marker A",
-                "signature": "opaque-A",
-            },
-            {"type": "text", "text": "part 1"},
-            {
-                "type": "tool_use",
-                "id": "t1",
-                "name": "lookup",
-                "input": {"item": "A"},
-            },
-            {"type": "redacted_thinking", "data": "opaque-B"},
-            {"type": "text", "text": "part 2"},
-            {
-                "type": "tool_use",
-                "id": "t2",
-                "name": "ping",
-                "input": {},
-            },
+        expected = [
+            _thinking("marker A", "opaque-A"),
+            _text("part 1"),
+            _tool_use("t1", "lookup", {"item": "A"}),
+            _redacted("opaque-B"),
+            _text("part 2"),
+            _tool_use("t2", "ping", {}),
         ]
         client, recorder = mock_http(
             httpx.Response(
@@ -2389,10 +2100,7 @@ class TestAssistantNativeReplay:
                 headers={"content-type": "text/event-stream"},
             ),
             httpx.Response(
-                200,
-                json=message_response(
-                    [{"type": "text", "text": "Done"}]
-                ),
+                200, json=message_response([_text("Done")])
             ),
         )
         chunks = list(
@@ -2412,15 +2120,14 @@ class TestAssistantNativeReplay:
             closing.choices[0].delta.provider_specific_fields[
                 "anthropic_content_blocks"
             ]
-            == expected_blocks
+            == expected
         )
 
-        reassembled = _reassemble_stream(chunks)
         rh.completion(
             model="claude-sonnet-4-6",
             messages=[
                 {"role": "user", "content": "Start"},
-                reassembled,
+                _reassemble_stream(chunks),
                 {
                     "role": "tool",
                     "tool_call_id": "t1",
@@ -2435,8 +2142,7 @@ class TestAssistantNativeReplay:
             client=client,
         )
         assert (
-            recorder.last_json["messages"][1]["content"]
-            == expected_blocks
+            recorder.last_json["messages"][1]["content"] == expected
         )
 
     def test_streaming_malformed_tool_json_omits_native_metadata(
@@ -2446,45 +2152,23 @@ class TestAssistantNativeReplay:
             "claude-sonnet-4-6", include_usage=False, json_mode=False
         )
         events = [
-            (
-                "content_block_start",
+            *_block_events(
+                0,
+                _tool_use("t1", "lookup", {}),
                 {
-                    "index": 0,
-                    "content_block": {
-                        "type": "tool_use",
-                        "id": "t1",
-                        "name": "lookup",
-                        "input": {},
-                    },
+                    "type": "input_json_delta",
+                    "partial_json": '{"broken":',
                 },
             ),
-            (
-                "content_block_delta",
-                {
-                    "index": 0,
-                    "delta": {
-                        "type": "input_json_delta",
-                        "partial_json": '{"broken":',
-                    },
-                },
-            ),
-            ("content_block_stop", {"index": 0}),
-            (
-                "message_delta",
-                {
-                    "type": "message_delta",
-                    "delta": {"stop_reason": "tool_use"},
-                },
-            ),
+            _ev("message_delta", delta={"stop_reason": "tool_use"}),
         ]
         chunks = [
             c for e, d in events for c in translator.handle(e, d)
         ]
-        closing = chunks[-1]
-        assert closing.choices[0].finish_reason == "tool_calls"
+        assert chunks[-1].choices[0].finish_reason == "tool_calls"
         assert (
             getattr(
-                closing.choices[0].delta,
+                chunks[-1].choices[0].delta,
                 "provider_specific_fields",
                 None,
             )
@@ -2507,17 +2191,10 @@ class TestAssistantNativeReplay:
                 200,
                 json=message_response(
                     [
-                        {
-                            "type": "thinking",
-                            "thinking": "marker A",
-                            "signature": "opaque-A",
-                        },
-                        {"type": "text", "text": "part 1"},
-                        {
-                            "type": "redacted_thinking",
-                            "data": "opaque-B",
-                        },
-                        {"type": "text", "text": "part 2"},
+                        _thinking("marker A", "opaque-A"),
+                        _text("part 1"),
+                        _redacted("opaque-B"),
+                        _text("part 2"),
                     ]
                 ),
             )
