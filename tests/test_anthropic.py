@@ -2493,18 +2493,18 @@ class TestAssistantNativeReplay:
             is None
         )
 
-    def _whitespace_case(self):
+    def _interleaved_tool_case(self):
         blocks = [
             _text("lead text"),
             _thinking("marker A", "opaque-A"),
-            _text("\n\n"),
+            _text("\nbetween text\n"),
             _tool_use("t1", "lookup", {"item": "A"}),
             _thinking("marker B", "opaque-B"),
         ]
         fallback = [
             _thinking("marker A", "opaque-A"),
             _thinking("marker B", "opaque-B"),
-            _text("lead text"),
+            _text("edited"),
             _tool_use("t1", "lookup", {"item": "A"}),
         ]
         tool_turn = {
@@ -2514,10 +2514,10 @@ class TestAssistantNativeReplay:
         }
         return blocks, fallback, tool_turn
 
-    def test_sync_whitespace_interleaved_round_trip_and_fallback(
+    def test_sync_interleaved_tool_round_trip_and_fallback(
         self, mock_http
     ):
-        blocks, fallback, tool_turn = self._whitespace_case()
+        blocks, fallback, tool_turn = self._interleaved_tool_case()
         client, recorder = mock_http(
             httpx.Response(
                 200,
@@ -2531,10 +2531,10 @@ class TestAssistantNativeReplay:
             client=client,
         )
         dumped = first.model_dump()["choices"][0]["message"]
-        assert dumped["content"] == "lead text\n\n"
+        assert dumped["content"] == "lead text\nbetween text\n"
         for assistant, expected in (
             (dumped, blocks),
-            ({**dumped, "content": "lead text"}, fallback),
+            ({**dumped, "content": "edited"}, fallback),
         ):
             rh.completion(
                 model="claude-sonnet-4-6",
@@ -2550,10 +2550,10 @@ class TestAssistantNativeReplay:
                 == expected
             )
 
-    async def test_async_whitespace_interleaved_round_trip_and_fallback(
+    async def test_async_interleaved_tool_round_trip_and_fallback(
         self, mock_http
     ):
-        blocks, fallback, tool_turn = self._whitespace_case()
+        blocks, fallback, tool_turn = self._interleaved_tool_case()
         client, recorder = mock_http(
             httpx.Response(
                 200,
@@ -2568,10 +2568,10 @@ class TestAssistantNativeReplay:
             client=client,
         )
         dumped = first.model_dump()["choices"][0]["message"]
-        assert dumped["content"] == "lead text\n\n"
+        assert dumped["content"] == "lead text\nbetween text\n"
         for assistant, expected in (
             (dumped, blocks),
-            ({**dumped, "content": "lead text"}, fallback),
+            ({**dumped, "content": "edited"}, fallback),
         ):
             await rh.acompletion(
                 model="claude-sonnet-4-6",
@@ -2586,3 +2586,161 @@ class TestAssistantNativeReplay:
                 recorder.last_json["messages"][1]["content"]
                 == expected
             )
+
+    def test_whitespace_only_text_blocks_use_safe_fallback(
+        self, mock_http
+    ):
+        lead_blocks = [
+            _text("lead text"),
+            _thinking("marker A", "opaque-A"),
+            _text("\n\n"),
+            _tool_use("t1", "lookup", {"item": "A"}),
+            _thinking("marker B", "opaque-B"),
+        ]
+        only_ws_blocks = [
+            _thinking("marker A", "opaque-A"),
+            _text("\n\n"),
+            _tool_use("t1", "lookup", {"item": "A"}),
+        ]
+        tool_turn = {
+            "role": "tool",
+            "tool_call_id": "t1",
+            "content": "result",
+        }
+        client, recorder = mock_http(
+            httpx.Response(
+                200,
+                json=message_response(
+                    lead_blocks, stop_reason="tool_use"
+                ),
+            ),
+            httpx.Response(200, json=message_response([_text("OK")])),
+            httpx.Response(
+                200,
+                json=message_response(
+                    only_ws_blocks, stop_reason="tool_use"
+                ),
+            ),
+            httpx.Response(200, json=message_response([_text("OK")])),
+        )
+
+        lead_msg = rh.completion(
+            model="claude-sonnet-4-6",
+            messages=messages("Start"),
+            client=client,
+        ).model_dump()["choices"][0]["message"]
+        assert lead_msg["content"] == "lead text\n\n"
+        assert "provider_specific_fields" not in lead_msg
+        rh.completion(
+            model="claude-sonnet-4-6",
+            messages=[
+                {"role": "user", "content": "Start"},
+                lead_msg,
+                tool_turn,
+            ],
+            client=client,
+        )
+        assert recorder.last_json["messages"][1]["content"] == [
+            _thinking("marker A", "opaque-A"),
+            _thinking("marker B", "opaque-B"),
+            _text("lead text\n\n"),
+            _tool_use("t1", "lookup", {"item": "A"}),
+        ]
+
+        ws_msg = rh.completion(
+            model="claude-sonnet-4-6",
+            messages=messages("Start"),
+            client=client,
+        ).model_dump()["choices"][0]["message"]
+        assert ws_msg["content"] == "\n\n"
+        assert "provider_specific_fields" not in ws_msg
+        rh.completion(
+            model="claude-sonnet-4-6",
+            messages=[
+                {"role": "user", "content": "Start"},
+                ws_msg,
+                tool_turn,
+            ],
+            client=client,
+        )
+        assert recorder.last_json["messages"][1]["content"] == [
+            _thinking("marker A", "opaque-A"),
+            _tool_use("t1", "lookup", {"item": "A"}),
+        ]
+
+        saved_ws = {
+            **lead_msg,
+            "provider_specific_fields": {
+                "anthropic_content_blocks": lead_blocks
+            },
+        }
+        assert self._replay(saved_ws) == [
+            _thinking("marker A", "opaque-A"),
+            _thinking("marker B", "opaque-B"),
+            _text("lead text\n\n"),
+            _tool_use("t1", "lookup", {"item": "A"}),
+        ]
+        saved_only_ws = {
+            **ws_msg,
+            "provider_specific_fields": {
+                "anthropic_content_blocks": only_ws_blocks
+            },
+        }
+        assert self._replay(saved_only_ws) == [
+            _thinking("marker A", "opaque-A"),
+            _tool_use("t1", "lookup", {"item": "A"}),
+        ]
+
+        translator = anthropic.StreamTranslator(
+            "claude-sonnet-4-6", include_usage=False, json_mode=False
+        )
+        events = [
+            *_block_events(
+                0,
+                {"type": "thinking", "thinking": ""},
+                {"type": "thinking_delta", "thinking": "marker A"},
+                {"type": "signature_delta", "signature": "opaque-A"},
+            ),
+            *_block_events(
+                1, _text(""), {"type": "text_delta", "text": "\n\n"}
+            ),
+            *_block_events(2, _tool_use("t1", "lookup", {})),
+            _ev("message_delta", delta={"stop_reason": "tool_use"}),
+        ]
+        chunks = [
+            c for e, d in events for c in translator.handle(e, d)
+        ]
+        text, reasoning, names, _, finish, _ = collect(chunks)
+        assert (text, reasoning, names, finish) == (
+            "\n\n",
+            "marker A",
+            {0: "lookup"},
+            "tool_calls",
+        )
+        assert (
+            getattr(
+                chunks[-1].choices[0].delta,
+                "provider_specific_fields",
+                None,
+            )
+            is None
+        )
+
+    def test_tool_arguments_match_guards_string_reserialization_error(
+        self, monkeypatch
+    ):
+        real_dumps = anthropic.dumps_str
+        calls = 0
+
+        def flaky_dumps(value):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise ValueError("cannot serialize")
+            return real_dumps(value)
+
+        monkeypatch.setattr(anthropic, "dumps_str", flaky_dumps)
+        assert (
+            anthropic._tool_arguments_match('{"a": 1}', {"a": 1})
+            is False
+        )

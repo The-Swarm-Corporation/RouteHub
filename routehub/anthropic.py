@@ -307,12 +307,12 @@ def _tool_arguments_match(arguments: Any, native_input: Any) -> bool:
             return True
         try:
             decoded = loads(arguments)
+            return (
+                isinstance(decoded, dict)
+                and dumps_str(decoded) == expected_json
+            )
         except (TypeError, ValueError):
             return False
-        return (
-            isinstance(decoded, dict)
-            and dumps_str(decoded) == expected_json
-        )
     if isinstance(arguments, dict):
         try:
             return dumps_str(arguments) == expected_json
@@ -411,7 +411,7 @@ def _native_assistant_blocks(
             return None
         if kind == "text":
             text = block.get("text")
-            if not isinstance(text, str) or not text:
+            if not isinstance(text, str) or not text.strip():
                 return None
             expected_text.append(text)
         elif kind == "tool_use":
@@ -515,8 +515,20 @@ def _translate_messages(
                     dict(b)
                     for b in message.get("thinking_blocks") or []
                 ]
-                blocks.extend(_content_blocks(message.get("content")))
-                for call in message.get("tool_calls") or []:
+                tool_calls = message.get("tool_calls") or []
+                content_blocks = _content_blocks(
+                    message.get("content")
+                )
+                if tool_calls:
+                    content_blocks = [
+                        b
+                        for b in content_blocks
+                        if b.get("type") != "text"
+                        or not isinstance(b.get("text"), str)
+                        or b["text"].strip()
+                    ]
+                blocks.extend(content_blocks)
+                for call in tool_calls:
                     function = call.get("function") or {}
                     blocks.append(
                         {
@@ -946,7 +958,10 @@ def to_chat_completion(
             chunk = block.get("text") or ""
             text.append(chunk)
             if chunk:
-                native_blocks.append(copy.deepcopy(block))
+                if not chunk.strip():
+                    capture_native = False
+                else:
+                    native_blocks.append(copy.deepcopy(block))
         elif kind == "tool_use":
             tool_input = block.get("input")
             if tool_input is None:
@@ -1162,8 +1177,12 @@ class StreamTranslator:
         blocks = []
         for index in sorted(self._blocks):
             block = self._blocks[index]
-            if block.get("type") == "text" and not block.get("text"):
-                continue
+            if block.get("type") == "text":
+                text = block.get("text")
+                if not text:
+                    continue
+                if not isinstance(text, str) or not text.strip():
+                    return []
             blocks.append(copy.deepcopy(block))
         return blocks if _needs_native_metadata(blocks) else []
 
