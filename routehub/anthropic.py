@@ -404,7 +404,10 @@ def _native_assistant_blocks(
         if not isinstance(block, dict):
             return None
         kind = block.get("type")
-        if kind not in _REPLAYABLE_ASSISTANT_BLOCKS:
+        if (
+            not isinstance(kind, str)
+            or kind not in _REPLAYABLE_ASSISTANT_BLOCKS
+        ):
             return None
         if kind == "text":
             text = block.get("text")
@@ -1289,7 +1292,10 @@ class StreamTranslator:
         Returns:
             List[Any]: Zero or more chunks.
         """
-        block = data.get("content_block") or {}
+        block = data.get("content_block")
+        if not isinstance(block, dict):
+            self._blocks_valid = False
+            return []
         index = data.get("index", 0)
         kind = block.get("type")
         self._block_kind[index] = kind
@@ -1298,7 +1304,11 @@ class StreamTranslator:
             and self.json_mode
             and block.get("name") == JSON_TOOL_NAME
         )
-        if kind in _REPLAYABLE_ASSISTANT_BLOCKS and not is_json_tool:
+        if (
+            isinstance(kind, str)
+            and kind in _REPLAYABLE_ASSISTANT_BLOCKS
+            and not is_json_tool
+        ):
             self._blocks[index] = copy.deepcopy(block)
         else:
             self._blocks_valid = False

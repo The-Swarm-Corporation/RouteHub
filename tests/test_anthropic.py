@@ -2438,3 +2438,151 @@ class TestAssistantNativeReplay:
 
         assert "provider_specific_fields" in dumped
         assert "provider_specific_fields" in streamed
+
+    @pytest.mark.parametrize("bad_type", [[], {"nested": 1}, 123])
+    def test_unhashable_or_non_string_block_type_falls_back_safely(
+        self, bad_type
+    ):
+        malformed = {
+            "role": "assistant",
+            "content": "hello",
+            "thinking_blocks": [_thinking("marker A", "opaque-A")],
+            "provider_specific_fields": {
+                "anthropic_content_blocks": [
+                    {"type": bad_type},
+                    _text("hello"),
+                ]
+            },
+        }
+        assert self._replay(malformed) == [
+            _thinking("marker A", "opaque-A"),
+            _text("hello"),
+        ]
+
+        translator = anthropic.StreamTranslator(
+            "claude-sonnet-4-6", include_usage=False, json_mode=False
+        )
+        events = [
+            *_block_events(
+                0,
+                {"type": "thinking", "thinking": ""},
+                {"type": "thinking_delta", "thinking": "marker A"},
+                {"type": "signature_delta", "signature": "opaque-A"},
+            ),
+            *_block_events(1, {"type": bad_type}),
+            *_block_events(
+                2, _text(""), {"type": "text_delta", "text": "hello"}
+            ),
+            _ev("message_delta", delta={"stop_reason": "end_turn"}),
+        ]
+        chunks = [
+            c for e, d in events for c in translator.handle(e, d)
+        ]
+        text, reasoning, _, _, finish, _ = collect(chunks)
+        assert (text, reasoning, finish) == (
+            "hello",
+            "marker A",
+            "stop",
+        )
+        assert (
+            getattr(
+                chunks[-1].choices[0].delta,
+                "provider_specific_fields",
+                None,
+            )
+            is None
+        )
+
+    def _whitespace_case(self):
+        blocks = [
+            _text("lead text"),
+            _thinking("marker A", "opaque-A"),
+            _text("\n\n"),
+            _tool_use("t1", "lookup", {"item": "A"}),
+            _thinking("marker B", "opaque-B"),
+        ]
+        fallback = [
+            _thinking("marker A", "opaque-A"),
+            _thinking("marker B", "opaque-B"),
+            _text("lead text"),
+            _tool_use("t1", "lookup", {"item": "A"}),
+        ]
+        tool_turn = {
+            "role": "tool",
+            "tool_call_id": "t1",
+            "content": "result",
+        }
+        return blocks, fallback, tool_turn
+
+    def test_sync_whitespace_interleaved_round_trip_and_fallback(
+        self, mock_http
+    ):
+        blocks, fallback, tool_turn = self._whitespace_case()
+        client, recorder = mock_http(
+            httpx.Response(
+                200,
+                json=message_response(blocks, stop_reason="tool_use"),
+            ),
+            httpx.Response(200, json=message_response([_text("OK")])),
+        )
+        first = rh.completion(
+            model="claude-sonnet-4-6",
+            messages=messages("Start"),
+            client=client,
+        )
+        dumped = first.model_dump()["choices"][0]["message"]
+        assert dumped["content"] == "lead text\n\n"
+        for assistant, expected in (
+            (dumped, blocks),
+            ({**dumped, "content": "lead text"}, fallback),
+        ):
+            rh.completion(
+                model="claude-sonnet-4-6",
+                messages=[
+                    {"role": "user", "content": "Start"},
+                    assistant,
+                    tool_turn,
+                ],
+                client=client,
+            )
+            assert (
+                recorder.last_json["messages"][1]["content"]
+                == expected
+            )
+
+    async def test_async_whitespace_interleaved_round_trip_and_fallback(
+        self, mock_http
+    ):
+        blocks, fallback, tool_turn = self._whitespace_case()
+        client, recorder = mock_http(
+            httpx.Response(
+                200,
+                json=message_response(blocks, stop_reason="tool_use"),
+            ),
+            httpx.Response(200, json=message_response([_text("OK")])),
+            is_async=True,
+        )
+        first = await rh.acompletion(
+            model="claude-sonnet-4-6",
+            messages=messages("Start"),
+            client=client,
+        )
+        dumped = first.model_dump()["choices"][0]["message"]
+        assert dumped["content"] == "lead text\n\n"
+        for assistant, expected in (
+            (dumped, blocks),
+            ({**dumped, "content": "lead text"}, fallback),
+        ):
+            await rh.acompletion(
+                model="claude-sonnet-4-6",
+                messages=[
+                    {"role": "user", "content": "Start"},
+                    assistant,
+                    tool_turn,
+                ],
+                client=client,
+            )
+            assert (
+                recorder.last_json["messages"][1]["content"]
+                == expected
+            )
