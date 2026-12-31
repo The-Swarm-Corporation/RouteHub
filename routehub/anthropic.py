@@ -17,6 +17,9 @@ ANTHROPIC_VERSION = "2023-06-01"
 DEFAULT_MAX_TOKENS = 4096
 JSON_TOOL_NAME = "json_tool_call"
 _NATIVE_CONTENT_KEY = "anthropic_content_blocks"
+_REPLAYABLE_ASSISTANT_BLOCKS = frozenset(
+    {"text", "thinking", "redacted_thinking", "tool_use"}
+)
 
 REASONING_BUDGETS = {
     "minimal": 1024,
@@ -353,6 +356,27 @@ def _thinking_block_matches(actual: Any, native: dict) -> bool:
     )
 
 
+def _needs_native_metadata(blocks: List[dict]) -> bool:
+    """Whether native block metadata adds anything beyond canonical rebuild.
+
+    Args:
+        blocks (List[dict]): Captured replayable Anthropic content blocks.
+
+    Returns:
+        bool: False for empty responses and single plain text blocks.
+    """
+    if not blocks:
+        return False
+    if len(blocks) == 1:
+        block = blocks[0]
+        if block.get("type") == "text" and all(
+            k in ("type", "text") or v is None
+            for k, v in block.items()
+        ):
+            return False
+    return True
+
+
 def _native_assistant_blocks(
     message: dict,
 ) -> Optional[List[dict]]:
@@ -380,7 +404,7 @@ def _native_assistant_blocks(
         if not isinstance(block, dict):
             return None
         kind = block.get("type")
-        if not isinstance(kind, str) or not kind:
+        if kind not in _REPLAYABLE_ASSISTANT_BLOCKS:
             return None
         if kind == "text":
             text = block.get("text")
@@ -909,8 +933,10 @@ def to_chat_completion(
     thinking_blocks: List[dict] = []
     reasoning: List[str] = []
     native_blocks: List[dict] = []
+    capture_native = True
     for block in data.get("content") or []:
         if not isinstance(block, dict):
+            capture_native = False
             continue
         kind = block.get("type")
         if kind == "text":
@@ -923,12 +949,8 @@ def to_chat_completion(
             if tool_input is None:
                 tool_input = {}
             if json_mode and block.get("name") == JSON_TOOL_NAME:
-                encoded = dumps_str(tool_input)
-                text.append(encoded)
-                if encoded:
-                    native_blocks.append(
-                        {"type": "text", "text": encoded}
-                    )
+                text.append(dumps_str(tool_input))
+                capture_native = False
                 continue
             tool_calls.append(
                 {
@@ -963,8 +985,8 @@ def to_chat_completion(
                 }
             )
             native_blocks.append(copy.deepcopy(block))
-        elif isinstance(kind, str) and kind:
-            native_blocks.append(copy.deepcopy(block))
+        else:
+            capture_native = False
 
     finish_reason = STOP_REASONS.get(data.get("stop_reason"), "stop")
     if finish_reason == "tool_calls" and not tool_calls:
@@ -978,7 +1000,7 @@ def to_chat_completion(
     if thinking_blocks:
         message["thinking_blocks"] = thinking_blocks
         message["reasoning_content"] = "".join(reasoning)
-    if native_blocks:
+    if capture_native and _needs_native_metadata(native_blocks):
         message["provider_specific_fields"] = {
             _NATIVE_CONTENT_KEY: native_blocks
         }
@@ -1103,15 +1125,6 @@ class StreamTranslator:
         if block is None:
             return
         parts = self._block_json.pop(index, None)
-        if self._block_kind.get(index) == "json_tool":
-            if parts:
-                text = "".join(parts)
-            elif index in self._unstreamed_input:
-                text = dumps_str(self._unstreamed_input[index])
-            else:
-                text = dumps_str(block.get("input") or {})
-            self._blocks[index] = {"type": "text", "text": text}
-            return
         if parts:
             try:
                 decoded = loads("".join(parts))
@@ -1131,7 +1144,8 @@ class StreamTranslator:
         """Build the ordered native Anthropic blocks seen in the stream.
 
         Returns:
-            List[dict]: Deep-copied native blocks, or empty when invalid.
+            List[dict]: Deep-copied native blocks, or empty when invalid
+            or unnecessary.
         """
         pending = list(self._block_json) + [
             index
@@ -1148,7 +1162,7 @@ class StreamTranslator:
             if block.get("type") == "text" and not block.get("text"):
                 continue
             blocks.append(copy.deepcopy(block))
-        return blocks
+        return blocks if _needs_native_metadata(blocks) else []
 
     def _chunk(
         self,
@@ -1279,13 +1293,20 @@ class StreamTranslator:
         index = data.get("index", 0)
         kind = block.get("type")
         self._block_kind[index] = kind
-        if isinstance(kind, str) and kind:
+        is_json_tool = (
+            kind == "tool_use"
+            and self.json_mode
+            and block.get("name") == JSON_TOOL_NAME
+        )
+        if kind in _REPLAYABLE_ASSISTANT_BLOCKS and not is_json_tool:
             self._blocks[index] = copy.deepcopy(block)
+        else:
+            self._blocks_valid = False
         if kind == "tool_use":
             self._unstreamed_input[index] = copy.deepcopy(
                 block.get("input") or {}
             )
-            if self.json_mode and block.get("name") == JSON_TOOL_NAME:
+            if is_json_tool:
                 self._block_kind[index] = "json_tool"
                 return []
             self._tool_index += 1
@@ -1336,18 +1357,34 @@ class StreamTranslator:
         index = data.get("index", 0)
         delta = data.get("delta") or {}
         kind = delta.get("type")
+        tracked = self._blocks.get(index)
         if kind == "text_delta":
             text = delta.get("text", "")
-            if index in self._blocks and isinstance(text, str):
-                self._blocks[index]["text"] = (
-                    self._blocks[index].get("text", "") + text
-                )
+            if (
+                tracked is not None
+                and tracked.get("type") == "text"
+                and isinstance(text, str)
+                and isinstance(tracked.get("text", ""), str)
+            ):
+                tracked["text"] = tracked.get("text", "") + text
+            else:
+                self._blocks_valid = False
             return [self._chunk({"content": text})]
         if kind == "input_json_delta":
             partial = delta.get("partial_json", "")
             if partial:
                 self._unstreamed_input.pop(index, None)
-                self._block_json.setdefault(index, []).append(partial)
+            if (
+                tracked is not None
+                and self._block_kind.get(index) == "tool_use"
+                and isinstance(partial, str)
+            ):
+                if partial:
+                    self._block_json.setdefault(index, []).append(
+                        partial
+                    )
+            else:
+                self._blocks_valid = False
             if self._block_kind.get(index) == "json_tool":
                 return (
                     [self._chunk({"content": partial})]
@@ -1370,10 +1407,17 @@ class StreamTranslator:
             ]
         if kind == "thinking_delta":
             text = delta.get("thinking", "")
-            if index in self._blocks and isinstance(text, str):
-                self._blocks[index]["thinking"] = (
-                    self._blocks[index].get("thinking", "") + text
+            if (
+                tracked is not None
+                and tracked.get("type") == "thinking"
+                and isinstance(text, str)
+                and isinstance(tracked.get("thinking", ""), str)
+            ):
+                tracked["thinking"] = (
+                    tracked.get("thinking", "") + text
                 )
+            else:
+                self._blocks_valid = False
             return [
                 self._chunk(
                     {
@@ -1386,13 +1430,20 @@ class StreamTranslator:
             ]
         if kind == "signature_delta":
             signature = delta.get("signature")
-            if isinstance(signature, str) and index in self._blocks:
-                existing = self._blocks[index].get("signature")
-                self._blocks[index]["signature"] = (
-                    existing + signature
-                    if isinstance(existing, str)
-                    else signature
-                )
+            existing = (
+                tracked.get("signature")
+                if tracked is not None
+                else None
+            )
+            if (
+                tracked is not None
+                and tracked.get("type") == "thinking"
+                and isinstance(signature, str)
+                and (existing is None or isinstance(existing, str))
+            ):
+                tracked["signature"] = (existing or "") + signature
+            else:
+                self._blocks_valid = False
             return [
                 self._chunk(
                     {
@@ -1406,13 +1457,7 @@ class StreamTranslator:
                     }
                 )
             ]
-        if kind == "citations_delta":
-            citation = delta.get("citation")
-            if citation is not None and index in self._blocks:
-                self._blocks[index].setdefault(
-                    "citations", []
-                ).append(copy.deepcopy(citation))
-            return []
+        self._blocks_valid = False
         return []
 
 

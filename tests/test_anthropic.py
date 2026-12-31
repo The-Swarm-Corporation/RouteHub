@@ -1714,23 +1714,9 @@ class TestAssistantNativeReplay:
                 id="split-text-around-opaque-block",
             ),
             pytest.param(
-                [
-                    _text("seg A"),
-                    {
-                        "type": "server_tool_use",
-                        "id": "srv_1",
-                        "name": "search",
-                        "input": {"q": "marker A"},
-                    },
-                    {
-                        "type": "web_search_tool_result",
-                        "tool_use_id": "srv_1",
-                        "content": [],
-                    },
-                    _text("seg B"),
-                ],
+                [_text("seg A"), _text("seg B")],
                 "end_turn",
-                id="split-text-around-server-blocks",
+                id="split-text-segments",
             ),
             pytest.param(
                 [
@@ -1859,6 +1845,124 @@ class TestAssistantNativeReplay:
         ]
         assert "cache_control" not in stored[-1]
 
+    def test_single_plain_text_omits_native_metadata(self, mock_http):
+        completion = anthropic.to_chat_completion(
+            message_response([_text("Hello")]),
+            "claude-sonnet-4-6",
+            False,
+        )
+        dumped = completion.model_dump()["choices"][0]["message"]
+        assert "provider_specific_fields" not in dumped
+        assert self._replay(dumped) == [_text("Hello")]
+
+        events = [
+            _ev(
+                "message_start",
+                message={"id": "msg_t", "model": "claude-sonnet-4-6"},
+            ),
+            *_block_events(
+                0,
+                {"type": "text", "text": "", "citations": None},
+                {"type": "text_delta", "text": "Hello"},
+            ),
+            _ev("message_delta", delta={"stop_reason": "end_turn"}),
+        ]
+        client, _ = mock_http(
+            httpx.Response(
+                200,
+                content=sse(events),
+                headers={"content-type": "text/event-stream"},
+            )
+        )
+        chunks = list(
+            rh.completion(
+                model="claude-sonnet-4-6",
+                messages=messages("Start"),
+                stream=True,
+                client=client,
+            )
+        )
+        assert (
+            getattr(
+                chunks[-1].choices[0].delta,
+                "provider_specific_fields",
+                None,
+            )
+            is None
+        )
+
+    def test_unsupported_blocks_use_previous_fallback(self):
+        dumped = _dumped_assistant(
+            [
+                _text("seg A"),
+                {
+                    "type": "server_tool_use",
+                    "id": "srv_1",
+                    "name": "search",
+                    "input": {"q": "marker A"},
+                },
+                {
+                    "type": "web_search_tool_result",
+                    "tool_use_id": "srv_1",
+                    "content": [],
+                },
+                _text("seg B"),
+            ],
+            stop_reason="end_turn",
+        )
+        assert "provider_specific_fields" not in dumped
+        assert self._replay(dumped) == [_text("seg Aseg B")]
+
+        injected = {
+            "role": "assistant",
+            "content": "seg Aseg B",
+            "provider_specific_fields": {
+                "anthropic_content_blocks": [
+                    _text("seg A"),
+                    {
+                        "type": "server_tool_use",
+                        "id": "srv_1",
+                        "name": "search",
+                        "input": {"q": "marker A"},
+                    },
+                    _text("seg B"),
+                ]
+            },
+        }
+        assert self._replay(injected) == [_text("seg Aseg B")]
+
+        translator = anthropic.StreamTranslator(
+            "claude-sonnet-4-6", include_usage=False, json_mode=False
+        )
+        events = [
+            *_block_events(
+                0,
+                {
+                    "type": "server_tool_use",
+                    "id": "srv_1",
+                    "name": "search",
+                    "input": {},
+                },
+                {
+                    "type": "input_json_delta",
+                    "partial_json": '{"q": "marker A"}',
+                },
+            ),
+            *_block_events(1, _tool_use("t1", "lookup", {})),
+            _ev("message_delta", delta={"stop_reason": "tool_use"}),
+        ]
+        chunks = [
+            c for e, d in events for c in translator.handle(e, d)
+        ]
+        assert (
+            getattr(
+                chunks[-1].choices[0].delta,
+                "provider_specific_fields",
+                None,
+            )
+            is None
+        )
+
     def test_json_mode_replay_converts_synthetic_tool_to_text(self):
         dumped = _dumped_assistant(
             [
@@ -1869,6 +1973,7 @@ class TestAssistantNativeReplay:
             ],
             json_mode=True,
         )
+        assert "provider_specific_fields" not in dumped
         assert self._replay(dumped) == [
             _thinking("marker A", "opaque-A"),
             _text('{"a":1}'),
@@ -2176,6 +2281,70 @@ class TestAssistantNativeReplay:
         )
 
     @pytest.mark.parametrize(
+        "text_block, extra_delta",
+        [
+            (
+                {"type": "text", "text": "", "citations": None},
+                {
+                    "type": "citations_delta",
+                    "citation": {"type": "marker"},
+                },
+            ),
+            (
+                {
+                    "type": "text",
+                    "text": "",
+                    "citations": "not-a-list",
+                },
+                {
+                    "type": "citations_delta",
+                    "citation": {"type": "marker"},
+                },
+            ),
+            (
+                _text(""),
+                {"type": "unknown_delta", "value": "marker"},
+            ),
+        ],
+    )
+    def test_streaming_unhandled_delta_invalidates_native_metadata(
+        self, text_block, extra_delta
+    ):
+        translator = anthropic.StreamTranslator(
+            "claude-sonnet-4-6", include_usage=False, json_mode=False
+        )
+        events = [
+            *_block_events(
+                0,
+                {"type": "thinking", "thinking": ""},
+                {"type": "thinking_delta", "thinking": "marker A"},
+                {"type": "signature_delta", "signature": "opaque-A"},
+            ),
+            *_block_events(
+                1,
+                text_block,
+                {"type": "text_delta", "text": "part 1"},
+                extra_delta,
+            ),
+            _ev("message_delta", delta={"stop_reason": "end_turn"}),
+        ]
+        chunks = [
+            c for e, d in events for c in translator.handle(e, d)
+        ]
+        text, reasoning, _, _, finish, _ = collect(chunks)
+        assert text == "part 1"
+        assert reasoning == "marker A"
+        assert finish == "stop"
+        assert (
+            getattr(
+                chunks[-1].choices[0].delta,
+                "provider_specific_fields",
+                None,
+            )
+            is None
+        )
+
+    @pytest.mark.parametrize(
         "target_model",
         [
             "gpt-5.4-mini",
@@ -2186,6 +2355,26 @@ class TestAssistantNativeReplay:
     def test_native_metadata_is_stripped_for_other_providers(
         self, mock_http, mock_openai, target_model
     ):
+        stream_events = [
+            _ev(
+                "message_start",
+                message={"id": "msg_s", "model": "claude-sonnet-4-6"},
+            ),
+            *_block_events(
+                0,
+                {"type": "thinking", "thinking": ""},
+                {"type": "thinking_delta", "thinking": "marker A"},
+                {"type": "signature_delta", "signature": "opaque-A"},
+            ),
+            *_block_events(
+                1, _text(""), {"type": "text_delta", "text": "part 1"}
+            ),
+            *_block_events(2, _redacted("opaque-B")),
+            *_block_events(
+                3, _text(""), {"type": "text_delta", "text": "part 2"}
+            ),
+            _ev("message_delta", delta={"stop_reason": "end_turn"}),
+        ]
         claude, _ = mock_http(
             httpx.Response(
                 200,
@@ -2197,7 +2386,12 @@ class TestAssistantNativeReplay:
                         _text("part 2"),
                     ]
                 ),
-            )
+            ),
+            httpx.Response(
+                200,
+                content=sse(stream_events),
+                headers={"content-type": "text/event-stream"},
+            ),
         )
         first = rh.completion(
             model="claude-sonnet-4-6",
@@ -2205,13 +2399,27 @@ class TestAssistantNativeReplay:
             client=claude,
         )
         dumped = first.model_dump()["choices"][0]["message"]
+        streamed = _reassemble_stream(
+            list(
+                rh.completion(
+                    model="claude-sonnet-4-6",
+                    messages=messages("Start"),
+                    stream=True,
+                    client=claude,
+                )
+            )
+        )
         assert "provider_specific_fields" in dumped
+        assert "provider_specific_fields" in streamed
 
         other, recorder = mock_openai(
             httpx.Response(200, json=chat_completion("OK")),
-            httpx.Response(200, json=chat_completion("OK")),
         )
-        for assistant in (first.choices[0].message, dumped):
+        for assistant in (
+            first.choices[0].message,
+            dumped,
+            streamed,
+        ):
             rh.completion(
                 model=target_model,
                 messages=[
@@ -2229,3 +2437,4 @@ class TestAssistantNativeReplay:
             assert sent["content"] == "part 1part 2"
 
         assert "provider_specific_fields" in dumped
+        assert "provider_specific_fields" in streamed
